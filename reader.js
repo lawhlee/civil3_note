@@ -229,3 +229,292 @@ q(".course-flow-link")?.addEventListener("click", () => {
   }
 });
 openClassRoute();
+
+// Personal highlighter for the reading text.
+(function initHighlighter() {
+  const article = document.querySelector("article.bodytext");
+  if (!article) return;
+  const palette = {yellow: "노랑", green: "초록", blue: "파랑", pink: "분홍"};
+  const page = location.pathname.split("/").pop() || "index.html";
+  const key = "civil3reader-highlights-v1:" + page;
+  const blocks = new Map();
+  const counts = new Map();
+  const selector = "p,h2,h3,h4,h5,blockquote,li,figcaption,.textfix";
+  for (const el of article.querySelectorAll(selector)) {
+    if (el.closest("nav,.chapterlist") || el.querySelector(selector)) continue;
+    const owner = el.closest("[id]");
+    const stem = [owner?.id || "article", el.parentElement.className, el.localName].join("/");
+    const index = counts.get(stem) || 0;
+    counts.set(stem, index + 1);
+    const id = el.id || stem + "/" + index;
+    blocks.set(id, el);
+  }
+
+  const menu = document.createElement("div");
+  menu.className = "ink-menu";
+  menu.hidden = true;
+  menu.setAttribute("role", "group");
+  menu.setAttribute("aria-label", "내 형광펜");
+  const label = document.createElement("span");
+  label.className = "ink-label";
+  label.textContent = "형광펜";
+  menu.append(label);
+  function button(name, action) {
+    const el = document.createElement("button");
+    el.type = "button";
+    el.dataset.action = action;
+    el.title = name;
+    el.setAttribute("aria-label", name);
+    menu.append(el);
+    return el;
+  }
+  for (const [color, name] of Object.entries(palette)) {
+    const el = button(name + " 형광펜", color);
+    el.className = "ink-swatch ink-" + color;
+  }
+  const erase = button("형광펜 지우기", "erase");
+  erase.className = "ink-erase";
+  erase.textContent = "지우기";
+  const status = document.createElement("div");
+  status.className = "ink-status";
+  status.setAttribute("role", "status");
+  document.body.append(menu, status);
+  const help = document.createElement("fieldset");
+  help.innerHTML = "<legend>내 형광펜</legend><p>본문에서 구절을 선택한 뒤 색을 고르세요. 모바일에서는 글자를 길게 누르면 됩니다. 칠한 곳을 누르면 색을 바꾸거나 지울 수 있습니다. 표시는 이 브라우저에 저장됩니다.</p>";
+  document.querySelector("#settings")?.append(help);
+
+  // Keep the exact quotation and nearby text as well as its position. When the
+  // notes are revised, ambiguous or missing quotations should stay unpainted.
+  function anchor(text, start, end) {
+    return {start, quote: text.slice(start, end), before: text.slice(Math.max(0, start - 24), start), after: text.slice(end, end + 24)};
+  }
+  function locate(saved, text) {
+    if (typeof saved.quote !== "string" || !saved.quote.length) return null;
+    let first = text.indexOf(saved.quote);
+    if (first < 0) return null;
+    const next = text.indexOf(saved.quote, first + 1);
+    if (next >= 0) {
+      const matches = [];
+      for (let pos = first; pos >= 0; pos = text.indexOf(saved.quote, pos + 1)) {
+        if (text.slice(0, pos).endsWith(saved.before) && text.slice(pos + saved.quote.length).startsWith(saved.after)) matches.push(pos);
+      }
+      if (!matches.includes(saved.start) && matches.length !== 1) return null;
+      first = matches.includes(saved.start) ? saved.start : matches[0];
+    }
+    return {start: first, end: first + saved.quote.length};
+  }
+  function read() {
+    try {
+      const items = JSON.parse(localStorage.getItem(key) || "[]");
+      return Array.isArray(items) ? items.filter(item => item && Object.hasOwn(palette, item.color) && typeof item.id === "string" && Array.isArray(item.parts)) : [];
+    } catch { return []; }
+  }
+  function offsets(part) {
+    const block = blocks.get(part?.block);
+    return block && locate(part, block.textContent);
+  }
+  function piece(block, start, end) {
+    return {block, ...anchor(blocks.get(block).textContent, start, end)};
+  }
+  function paint(items) {
+    for (const mark of article.querySelectorAll(".personal-ink")) {
+      const parent = mark.parentNode;
+      mark.replaceWith(...mark.childNodes);
+      parent.normalize();
+    }
+    const byBlock = new Map();
+    for (const item of items) {
+      for (const part of item.parts) {
+        const range = offsets(part);
+        if (!range) continue;
+        if (!byBlock.has(part.block)) byBlock.set(part.block, []);
+        byBlock.get(part.block).push({...range, color: item.color, id: item.id});
+      }
+    }
+    for (const [id, spans] of byBlock) {
+      spans.sort((a, b) => a.start - b.start);
+      // Edits can bring two formerly separate quotes to the same position.
+      let previousEnd = 0;
+      for (const span of spans) {
+        span.start = Math.max(span.start, previousEnd);
+        previousEnd = Math.max(previousEnd, span.end);
+      }
+      const walker = document.createTreeWalker(blocks.get(id), NodeFilter.SHOW_TEXT);
+      const nodes = [];
+      while (walker.nextNode()) nodes.push(walker.currentNode);
+      let pos = 0;
+      for (const node of nodes) {
+        const end = pos + node.length;
+        // Work backwards so splitting the text leaves lower offsets intact.
+        for (let i = spans.length - 1; i >= 0; --i) {
+          const span = spans[i];
+          const a = Math.max(pos, span.start), b = Math.min(end, span.end);
+          if (a >= b) continue;
+          const selected = node.splitText(a - pos);
+          selected.splitText(b - a);
+          const mark = document.createElement("mark");
+          mark.className = "personal-ink ink-" + span.color;
+          mark.dataset.inkId = span.id;
+          selected.replaceWith(mark);
+          mark.append(selected);
+        }
+        pos = end;
+      }
+    }
+  }
+
+  let items = read();
+  paint(items);
+  let active = null;
+  function dismiss() { active = null; menu.hidden = true; }
+  function place() {
+    if (!active) return;
+    const rects = Array.from(active.range.getClientRects()).filter(r =>
+      r.width && r.height && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth);
+    if (!rects.length) { menu.hidden = true; return; }
+    menu.hidden = false;
+    const r = rects[rects.length - 1];
+    const width = menu.offsetWidth, height = menu.offsetHeight;
+    const clamp = (n, max) => Math.max(6, Math.min(n, max - 6));
+    menu.style.left = clamp((r.left + r.right - width) / 2, innerWidth - width) + "px";
+    menu.style.top = clamp(r.bottom + height + 12 <= innerHeight ? r.bottom + 6 : r.top - height - 6, innerHeight - height) + "px";
+  }
+  function open(activeTarget, canErase) {
+    active = activeTarget;
+    erase.hidden = !canErase;
+    for (const el of menu.querySelectorAll(".ink-swatch")) {
+      el.setAttribute("aria-pressed", String(active.color === el.dataset.action));
+    }
+    menu.hidden = false;
+    place();
+  }
+  function intersection(a, b) { return a.start < b.end && b.start < a.end; }
+  function selectedParts(range) {
+    const parts = new Map();
+    for (const [id, block] of blocks) {
+      if (!range.intersectsNode(block) || block.closest("details:not([open])") || !block.getClientRects().length) continue;
+      const offset = (node, pos, fallback) => {
+        if (!block.contains(node)) return fallback;
+        const prefix = document.createRange();
+        prefix.selectNodeContents(block);
+        prefix.setEnd(node, pos);
+        return prefix.toString().length;
+      };
+      const text = block.textContent;
+      const start = offset(range.startContainer, range.startOffset, 0);
+      const end = offset(range.endContainer, range.endOffset, text.length);
+      if (text.slice(start, end).trim()) parts.set(id, {start, end});
+    }
+    return parts;
+  }
+  function inspectSelection() {
+    const sel = window.getSelection();
+    if (!sel?.rangeCount || sel.isCollapsed) {
+      if (active && !active.id && !menu.contains(document.activeElement)) dismiss();
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (!article.contains(range.commonAncestorContainer)) { dismiss(); return; }
+    const parts = selectedParts(range);
+    if (!parts.size) { dismiss(); return; }
+    const overlaps = items.some(item => item.parts.some(part => {
+      const existing = offsets(part), target = parts.get(part.block);
+      return existing && target && intersection(existing, target);
+    }));
+    open({range: range.cloneRange(), parts}, overlaps);
+  }
+  let frame = 0;
+  function scheduleInspect() {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(inspectSelection);
+  }
+  document.addEventListener("selectionchange", scheduleInspect);
+  article.addEventListener("pointerup", scheduleInspect);
+  article.addEventListener("click", event => {
+    if (!window.getSelection()?.isCollapsed) return;
+    const mark = event.target.closest(".personal-ink");
+    if (!mark || event.target.closest("a,button,summary")) return;
+    const item = items.find(item => item.id === mark.dataset.inkId);
+    if (!item) return;
+    const range = document.createRange();
+    range.selectNodeContents(mark);
+    open({id: item.id, color: item.color, range}, true);
+  });
+  document.addEventListener("pointerdown", e => {
+    if (!menu.contains(e.target)) dismiss();
+  });
+  menu.addEventListener("pointerdown", e => { if (e.target.closest("button")) e.preventDefault(); });
+  document.addEventListener("keydown", e => {
+    if (!active || menu.hidden) return;
+    if (e.key === "Escape") { dismiss(); return; }
+    if (e.key === "Tab" && !e.shiftKey && !menu.contains(document.activeElement)) {
+      e.preventDefault();
+      menu.querySelector("button").focus({preventScroll: true});
+    }
+  });
+  menu.addEventListener("focusout", e => {
+    if (e.relatedTarget && !menu.contains(e.relatedTarget)) dismiss();
+  });
+  window.addEventListener("scroll", place, {passive: true});
+  window.addEventListener("resize", place);
+
+  function modify(current, target, color) {
+    if (target.id) {
+      if (!color) return current.filter(item => item.id !== target.id);
+      return current.map(item => item.id === target.id ? {...item, color} : item);
+    }
+    const result = [];
+    for (const item of current) {
+      const parts = [];
+      for (const part of item.parts) {
+        const cut = target.parts.get(part.block);
+        const old = cut && offsets(part);
+        if (!old || !intersection(old, cut)) { parts.push(part); continue; }
+        if (old.start < cut.start) parts.push(piece(part.block, old.start, cut.start));
+        if (cut.end < old.end) parts.push(piece(part.block, cut.end, old.end));
+      }
+      if (parts.length) result.push({...item, parts});
+    }
+    if (color) {
+      const parts = Array.from(target.parts, ([id, span]) => piece(id, span.start, span.end));
+      result.push({id: crypto.randomUUID(), color, parts});
+    }
+    return result;
+  }
+  menu.addEventListener("click", async event => {
+    const btn = event.target.closest("button");
+    if (!active || !btn) return;
+    const action = btn.dataset.action;
+    const target = active;
+    const focused = menu.contains(document.activeElement);
+    const returnTo = target.range.startContainer.parentElement.closest(selector);
+    function save() {
+      const updated = modify(read(), target, action === "erase" ? null : action);
+      localStorage.setItem(key, JSON.stringify(updated));
+      return updated;
+    }
+    let next;
+    try {
+      next = navigator.locks ? await navigator.locks.request(key, save) : save();
+    } catch {
+      status.textContent = "형광펜을 저장할 수 없습니다. 브라우저의 사이트 저장 공간을 확인해 주세요.";
+      setTimeout(() => { status.textContent = ""; }, 5000);
+      return;
+    }
+    dismiss();
+    window.getSelection()?.removeAllRanges();
+    items = next;
+    paint(items);
+    if (focused && returnTo) {
+      returnTo.tabIndex = -1;
+      returnTo.focus({preventScroll: true});
+    }
+  });
+  function restore() {
+    dismiss();
+    items = read();
+    paint(items);
+  }
+  window.addEventListener("storage", e => { if (e.key === key || e.key === null) restore(); });
+  window.addEventListener("pageshow", e => { if (e.persisted) restore(); });
+})();
