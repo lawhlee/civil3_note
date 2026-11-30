@@ -366,18 +366,51 @@ openClassRoute();
   let items = read();
   paint(items);
   let active = null;
+  let drag = null;
   function dismiss() { active = null; menu.hidden = true; }
+
+  function visibleRect(rect) {
+    return rect && rect.height > 0 && rect.bottom > 0 && rect.top < innerHeight &&
+      rect.right >= 0 && rect.left <= innerWidth;
+  }
+
+  function menuAnchor() {
+    if (drag) {
+      // A clearance around the pointer leaves the current line and touch handle usable.
+      const gap = drag.touch ? 36 : 24;
+      return {x: drag.x, top: drag.y - gap, bottom: drag.y + gap,
+        above: drag.y >= drag.startY - 8, leftward: drag.x < drag.startX};
+    }
+    // A DOM range is always in document order. Its start is the moving end
+    // when the user extends the selection backwards, including with Shift.
+    const caret = active.range.cloneRange();
+    caret.collapse(Boolean(active.backward));
+    let rect = caret.getBoundingClientRect();
+    if (!rect.height || active.id) {
+      const rects = Array.from(active.range.getClientRects()).filter(visibleRect);
+      rect = active.backward ? rects[0] : rects.at(-1);
+    }
+    if (!visibleRect(rect)) return null;
+    const x = active.id ? (rect.left + rect.right) / 2 : active.backward ? rect.left : rect.right;
+    return {x, top: rect.top - 6, bottom: rect.bottom + 6,
+      above: !active.id && !active.backward, leftward: Boolean(active.backward)};
+  }
+
   function place() {
     if (!active) return;
-    const rects = Array.from(active.range.getClientRects()).filter(r =>
-      r.width && r.height && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth);
-    if (!rects.length) { menu.hidden = true; return; }
+    const anchor = menuAnchor();
+    if (!anchor) { menu.hidden = true; return; }
     menu.hidden = false;
-    const r = rects[rects.length - 1];
     const width = menu.offsetWidth, height = menu.offsetHeight;
-    const clamp = (n, max) => Math.max(6, Math.min(n, max - 6));
-    menu.style.left = clamp((r.left + r.right - width) / 2, innerWidth - width) + "px";
-    menu.style.top = clamp(r.bottom + height + 12 <= innerHeight ? r.bottom + 6 : r.top - height - 6, innerHeight - height) + "px";
+    const above = anchor.top - height;
+    const below = anchor.bottom;
+    const fitsAbove = above >= 6, fitsBelow = below + height <= innerHeight - 6;
+    const useAbove = fitsAbove && (anchor.above || !fitsBelow) ||
+      !fitsAbove && !fitsBelow && anchor.top > innerHeight - anchor.bottom;
+    const x = anchor.x - width * (active.id ? 0.5 : anchor.leftward ? 0.25 : 0.75);
+    const clamp = (value, max) => Math.max(6, Math.min(value, max - 6));
+    menu.style.left = clamp(x, innerWidth - width) + "px";
+    menu.style.top = clamp(useAbove ? above : below, innerHeight - height) + "px";
   }
   function open(activeTarget, canErase) {
     active = activeTarget;
@@ -415,21 +448,63 @@ openClassRoute();
     }
     const range = sel.getRangeAt(0);
     if (!article.contains(range.commonAncestorContainer)) { dismiss(); return; }
+    const backward = sel.focusNode === range.startContainer && sel.focusOffset === range.startOffset;
+    const target = {range: range.cloneRange(), backward};
+    if (drag) {
+      // Only position the preview during a drag. Resolve the selected paragraphs
+      // and existing highlights once the user can act on the selection.
+      open(target, false);
+      return;
+    }
     const parts = selectedParts(range);
     if (!parts.size) { dismiss(); return; }
     const overlaps = items.some(item => item.parts.some(part => {
       const existing = offsets(part), target = parts.get(part.block);
       return existing && target && intersection(existing, target);
     }));
-    open({range: range.cloneRange(), parts}, overlaps);
+    open({...target, parts}, overlaps);
   }
   let frame = 0;
   function scheduleInspect() {
-    cancelAnimationFrame(frame);
-    frame = requestAnimationFrame(inspectSelection);
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      inspectSelection();
+    });
   }
   document.addEventListener("selectionchange", scheduleInspect);
-  article.addEventListener("pointerup", scheduleInspect);
+  function endDrag() {
+    if (!drag) return;
+    drag = null;
+    menu.inert = false;
+    menu.classList.remove("ink-dragging");
+    // Recompute before enabling actions, even if the pointer was released
+    // outside the article and no final selectionchange event is delivered.
+    inspectSelection();
+    scheduleInspect();
+  }
+  document.addEventListener("pointerdown", event => {
+    if (menu.contains(event.target) || !event.isPrimary) return;
+    endDrag();
+    dismiss();
+    if (event.button !== 0 || !article.contains(event.target) ||
+        event.target.closest("a,button,summary,input,select")) return;
+    drag = {id: event.pointerId, x: event.clientX, y: event.clientY,
+      startX: event.clientX, startY: event.clientY, touch: event.pointerType === "touch"};
+    menu.inert = true;
+    menu.classList.add("ink-dragging");
+  });
+  document.addEventListener("pointermove", event => {
+    if (!drag || event.pointerId !== drag.id) return;
+    if (!event.buttons) { endDrag(); return; }
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    scheduleInspect();
+  }, {passive: true});
+  function finishPointer(event) { if (drag?.id === event.pointerId) endDrag(); }
+  window.addEventListener("pointerup", finishPointer, true);
+  window.addEventListener("pointercancel", finishPointer, true);
+  window.addEventListener("blur", endDrag);
   article.addEventListener("click", event => {
     if (!window.getSelection()?.isCollapsed) return;
     const mark = event.target.closest(".personal-ink");
@@ -440,12 +515,9 @@ openClassRoute();
     range.selectNodeContents(mark);
     open({id: item.id, color: item.color, range}, true);
   });
-  document.addEventListener("pointerdown", e => {
-    if (!menu.contains(e.target)) dismiss();
-  });
   menu.addEventListener("pointerdown", e => { if (e.target.closest("button")) e.preventDefault(); });
   document.addEventListener("keydown", e => {
-    if (!active || menu.hidden) return;
+    if (drag || !active || menu.hidden) return;
     if (e.key === "Escape") { dismiss(); return; }
     if (e.key === "Tab" && !e.shiftKey && !menu.contains(document.activeElement)) {
       e.preventDefault();
@@ -483,7 +555,7 @@ openClassRoute();
   }
   menu.addEventListener("click", async event => {
     const btn = event.target.closest("button");
-    if (!active || !btn) return;
+    if (drag || !active || !btn) return;
     const action = btn.dataset.action;
     const target = active;
     const focused = menu.contains(document.activeElement);

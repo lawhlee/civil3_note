@@ -87,6 +87,7 @@ html:not(.flows-on) .course-flow:target > .flow-prompt {display:inline-flex;colo
   background: #fff; box-shadow: 0 3px 14px #193d2b30;
   color: var(--ink); line-height: 1; user-select: none;
 }
+.ink-menu.ink-dragging, .ink-menu.ink-dragging * { pointer-events: none; }
 .ink-menu[hidden], .ink-menu [hidden] { display: none; }
 .ink-label { font-size: 13px; font-weight: 600; padding: 0 5px; }
 .ink-menu button {
